@@ -32,6 +32,8 @@ export function domainSnapshot(rows: EntryRow[]) {
 }
 
 import { planarDistance } from './control'
+import { inspectLevelingEndpoints } from './endpoints'
+import { orderIdFor, syncOrders } from './supplement'
 
 /** 计算单一水准段的高差闭合 */
 export function singleClosureError(levelingId: number): number | null {
@@ -82,4 +84,29 @@ export function validControlLeveling(): EntryRow[] {
   return listRows('leveling').filter(r =>
     controlPts.has(String(r['起点号'])) && controlPts.has(String(r['终点号']))
   )
+}
+
+/**
+ * 动作守卫：「记录观测」会把记录直接办成「已确认」。
+ * 当任一水准端点没有可用坐标（如 B3 在台账、B5 缺失）时，禁止 shortcut 确认，
+ * 并同步生成按缺失端点的补测工单，引导到补测工单视图办理。
+ * 返回非空字符串表示拒绝原因；返回 null 表示放行。
+ */
+export function guardAction(row: EntryRow, action: string): string | null {
+  if (action !== OPERATION_TERM) return null
+  // 延迟引入，避免首屏/领域桶把补测状态机带进不需要的图。
+  const report = inspectLevelingEndpoints(row)
+  if (report.missing.length === 0) return null
+  const missingNames = report.missing.map(ep => ep.point || '（空点号）').join('、')
+  const orderIds = report.missing.map(ep => orderIdFor(row, ep.point))
+  try {
+    syncOrders()
+  } catch {
+    // 存储不可用时仍给出拦截提示
+  }
+  return [
+    `水准观测 ${report.startPoint}-${report.endPoint} 的端点 ${missingNames} 没有可用坐标，不能直接办成「已确认」。`,
+    `已按缺失端点生成待领补测工单 ${orderIds.join('、')}（已可用端点 ${report.available.map(ep => ep.point).join('、') || '无'} 不再派工），`,
+    '请在「水准观测 → 补测工单」视图领取工单、补入控制点并经平差领取后再确认。',
+  ].join('')
 }

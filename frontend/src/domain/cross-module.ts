@@ -18,6 +18,8 @@
 
 import { listRows, allRows, saveRows } from '@/data/local-store'
 import type { EntryRow } from '@/data/types'
+import { inspectLevelingEndpoints } from './endpoints'
+import { orderIdFor } from './supplement'
 
 /* ------------------------------------------------------------------ */
 /* 类型定义                                                           */
@@ -55,6 +57,10 @@ export interface CrossModuleOutput {
   summary: string
   /** 状态: linked | unlinked | pending */
   status: 'linked' | 'unlinked' | 'pending'
+  /** Flow 2 专用：不可用端点号 */
+  missingPoints?: string[]
+  /** Flow 2 专用：按缺失端点派生的补测工单 ID */
+  supplementOrderIds?: string[]
 }
 
 /* ------------------------------------------------------------------ */
@@ -90,35 +96,38 @@ export function flowZoneControlBind(): CrossModuleOutput[] {
 /* ------------------------------------------------------------------ */
 
 export function flowControlLevelingClosure(): CrossModuleOutput[] {
-  const controls = listRows('control').filter(r => r.status === '已确认')
   const levelings = listRows('leveling')
   const outputs: CrossModuleOutput[] = []
 
   for (const lev of levelings) {
-    const startPt = controls.find(c => String(c['点号']) === String(lev['起点号']))
-    const endPt = controls.find(c => String(c['点号']) === String(lev['终点号']))
-    if (startPt && endPt) {
-      const dx = parseFloat(String(startPt['X坐标'])) - parseFloat(String(endPt['X坐标']))
-      const dy = parseFloat(String(startPt['Y坐标'])) - parseFloat(String(endPt['Y坐标']))
+    const report = inspectLevelingEndpoints(lev)
+    if (report.missing.length === 0 && report.start.x !== null && report.end.x !== null && report.start.y !== null && report.end.y !== null) {
+      const dx = (report.start.x ?? 0) - (report.end.x ?? 0)
+      const dy = (report.start.y ?? 0) - (report.end.y ?? 0)
       const closure = Math.sqrt(dx * dx + dy * dy).toFixed(3)
       outputs.push({
         sourceModule: 'control',
-        sourceId: Number(startPt.id),
+        sourceId: Number(report.start.row?.id ?? 0),
         sourceField: 'X坐标',
         targetModule: 'leveling',
         targetId: Number(lev.id),
-        summary: `起点 ${lev['起点号']} → 终点 ${lev['终点号']}，平面距离 ${closure}m`,
+        summary: `起点 ${report.startPoint} → 终点 ${report.endPoint}，平面距离 ${closure}m`,
         status: 'linked',
       })
     } else {
+      const missingPoints = report.missing.map((ep) => ep.point).filter(Boolean)
+      const supplementOrderIds = report.missing.map((ep) => orderIdFor(lev, ep.point))
       outputs.push({
         sourceModule: 'control',
         sourceId: 0,
         sourceField: '点号',
         targetModule: 'leveling',
         targetId: Number(lev.id),
-        summary: `水准观测 ${lev['起点号']}-${lev['终点号']} 控制点缺失`,
+        // 保留题目中的原始提示前缀，同时点明具体缺失端点与台账现状。
+        summary: report.summary,
         status: 'unlinked',
+        missingPoints,
+        supplementOrderIds,
       })
     }
   }

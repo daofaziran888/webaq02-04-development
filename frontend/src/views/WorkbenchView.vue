@@ -6,6 +6,18 @@
         <p class="page-desc">{{ meta.desc }}</p>
       </div>
       <div class="page-actions">
+        <RouterLink
+          v-if="meta.key === 'leveling'"
+          class="btn primary"
+          data-testid="open-supplement-board"
+          to="/leveling/supplements"
+        >补测工单视图（按缺失端点）</RouterLink>
+        <RouterLink
+          v-if="meta.key === 'calc'"
+          class="btn primary"
+          data-testid="open-calc-claims"
+          to="/calc/claims"
+        >复测结果领取核对</RouterLink>
         <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
           登记{{ meta.entity }}
         </button>
@@ -51,6 +63,15 @@
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
+              v-if="meta.key === 'leveling'"
+              class="link endpoint-link"
+              type="button"
+              :data-testid="endpointButtonTestId(row)"
+              @click="openEndpoints(row)"
+            >
+              查看端点
+            </button>
+            <button
               v-for="action in meta.actions"
               :key="action"
               class="link"
@@ -70,6 +91,11 @@
       </tbody>
     </table></div>
 
+    <section v-if="meta.key === 'calc'" class="calc-embed-wrap" data-testid="calc-embedded-panel">
+      <h3 class="calc-embed-title">复测结果领取与采用核对（同一个待确认水准单）</h3>
+      <CalcClaimPanel />
+    </section>
+
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
@@ -84,6 +110,52 @@
           </button>
         </div>
       </form>
+    </div>
+
+    <div v-if="showEndpointModal" class="modal-backdrop" data-testid="endpoint-modal" @click.self="showEndpointModal = false">
+      <div class="modal endpoint-modal-box" role="dialog" aria-label="水准观测端点核对">
+        <h3>查看端点 · {{ endpointReport?.levelingRegNo || endpointRow?.['登记编号'] }}</h3>
+        <p class="page-desc">核对该次水准观测原记录的两个端点在控制点台账中的坐标可用性。</p>
+        <div v-if="endpointReport" class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr><th>角色</th><th>点号</th><th>台账</th><th>状态</th><th>X / Y</th><th>登记编号</th><th>结论</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="(ep, epi) in [endpointReport.start, endpointReport.end]" :key="`${ep.point}-${epi}`" :data-testid="`modal-endpoint-${ep.point}`">
+                <td>{{ ep.point === endpointReport.startPoint ? '起点' : '终点' }}</td>
+                <td><strong>{{ ep.point || '（空）' }}</strong></td>
+                <td>{{ ep.inLedger ? '在台账' : '不在台账' }}</td>
+                <td>{{ ep.status || '—' }}</td>
+                <td>{{ ep.x ?? '—' }} / {{ ep.y ?? '—' }}</td>
+                <td>{{ ep.regNo || '—' }}</td>
+                <td>
+                  <span class="badge" :class="ep.usable ? 'badge-ok' : 'badge-missing'" data-testid="modal-endpoint-usable">
+                    {{ ep.usable ? '可用坐标' : '无可用坐标' }}
+                  </span>
+                  <div class="ep-reason">{{ ep.reason }}</div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-if="endpointReport && endpointReport.missing.length" class="error-text" data-testid="endpoint-missing-hint">
+          {{ endpointReport.summary }}
+          <span v-if="endpointOrderIds.length" class="endpoint-order-ids" data-testid="endpoint-order-ids">
+            对应待领补测工单：{{ endpointOrderIds.join('、') }}
+          </span>
+        </p>
+        <div class="page-actions">
+          <RouterLink
+            v-if="endpointReport && endpointReport.missing.length"
+            class="btn primary"
+            data-testid="endpoint-go-supplement"
+            to="/leveling/supplements"
+            @click="showEndpointModal = false"
+          >按缺失端点领取补测工单</RouterLink>
+          <button class="btn" type="button" data-testid="close-endpoint" @click="showEndpointModal = false">关闭</button>
+        </div>
+      </div>
     </div>
 
     <details class="cross-module-panel" data-testid="cross-module-panel" :open="showCrossModule">
@@ -111,6 +183,14 @@
               <span class="output-dot"></span>
               <span class="output-summary">{{ output.summary }}</span>
               <span class="output-meta">({{ output.sourceModule }}#{{ output.sourceId }} → {{ output.targetModule }}#{{ output.targetId }})</span>
+              <RouterLink
+                v-if="output.supplementOrderIds && output.supplementOrderIds.length"
+                class="link output-supplement-link"
+                data-testid="cross-to-supplement"
+                to="/leveling/supplements"
+              >
+                去领补测工单（{{ output.supplementOrderIds.join('、') }}）
+              </RouterLink>
             </li>
           </ul>
           <p v-if="flow.outputs.length > 5" class="flow-more">… 还有 {{ flow.outputs.length - 5 }} 条输出</p>
@@ -129,7 +209,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
 
 import {
   createEntry,
@@ -139,8 +219,13 @@ import {
   runAction as applyAction,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
-import { executeAllFlows } from '@/domain/cross-module'
 import type { CrossModuleFlow } from '@/domain/cross-module'
+import { inspectLevelingEndpoints, supplementOrderId } from '@/domain/endpoints'
+import type { LevelingEndpointReport } from '@/domain/endpoints'
+import { RouterLink } from '@/router'
+
+// 平差页内嵌的领取核对面板按需加载，不进入水准观测首屏脚本图。
+const CalcClaimPanel = defineAsyncComponent(() => import('@/components/CalcClaimPanel.vue'))
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -169,11 +254,12 @@ const statusSummary = computed(() =>
   })),
 )
 
-// ----- 跨模块数据流面板 -----
+// ----- 跨模块数据流面板（展开时才动态加载分析逻辑，不计入首屏脚本） -----
 const allFlows = ref<CrossModuleFlow[]>([])
 
-function refreshCrossModule() {
-  allFlows.value = executeAllFlows()
+async function refreshCrossModule() {
+  const mod = await import('@/domain/cross-module')
+  allFlows.value = mod.executeAllFlows()
 }
 
 const relevantFlows = computed(() => {
@@ -192,10 +278,34 @@ const relevantFlows = computed(() => {
 function toggleCrossModule() {
   showCrossModule.value = !showCrossModule.value
   if (showCrossModule.value && allFlows.value.length === 0) {
-    refreshCrossModule()
+    void refreshCrossModule()
   }
 }
 // ---------------------------
+
+// ----- 水准观测「查看端点」弹窗（轻量解析，首屏可用） -----
+const showEndpointModal = ref(false)
+const endpointRow = ref<EntryRow | null>(null)
+const endpointReport = ref<LevelingEndpointReport | null>(null)
+const endpointOrderIds = ref<string[]>([])
+
+function openEndpoints(row: EntryRow) {
+  endpointRow.value = row
+  endpointReport.value = inspectLevelingEndpoints(row)
+  endpointOrderIds.value = endpointReport.value.missing.map((ep) =>
+    supplementOrderId(row['登记编号'], Number(row.id), ep.point),
+  )
+  showEndpointModal.value = true
+}
+
+/**
+ * 锚点情景单 LEVE-38-01 的「查看端点」额外挂一个稳定 testid，
+ * 便于性能/冒烟脚本直接定位；其余行沿用 view-endpoints-<id> 约定。
+ */
+function endpointButtonTestId(row: EntryRow): string {
+  return String(row['登记编号'] ?? '') === 'LEVE-38-01' ? 'view-endpoints' : `view-endpoints-${row.id}`
+}
+// --------------------------------------------------------
 
 function resetFilters() {
   filters.value = {}

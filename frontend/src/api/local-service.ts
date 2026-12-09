@@ -1,7 +1,6 @@
 import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
-import { domainFor } from '@/domain'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -29,9 +28,20 @@ export function listEntries(key: string, filters: Record<string, string> = {}): 
   return { items: matched, total: matched.length, page: 1, size: matched.length }
 }
 
-export function createEntry(key: string, values: Record<string, string>): ActionResult {
+/**
+ * 领域注册表按需加载：首屏只需要模块元数据与本地行数据，
+ * 各模块的校验/动作规则（以及补测状态机）在真正登记或执行动作时才拉取，
+ * 保证水准观测日常登记表首屏脚本传输量达标。
+ */
+async function domainForAsync(key: string) {
+  const mod = await import('@/domain')
+  return mod.domainFor(key)
+}
+
+export async function createEntry(key: string, values: Record<string, string>): Promise<ActionResult> {
   const meta = moduleMeta(key)
-  const missing = domainFor(key).validate(values)
+  const domain = await domainForAsync(key)
+  const missing = domain.validate(values)
   if (missing.length) {
     return { ok: false, message: `缺少必填字段：${missing.join('、')}` }
   }
@@ -48,9 +58,10 @@ export function createEntry(key: string, values: Record<string, string>): Action
   return { ok: true, message: `${meta.entity}已登记` }
 }
 
-export function runAction(key: string, id: number, action: string): ActionResult {
+export async function runAction(key: string, id: number, action: string): Promise<ActionResult> {
   const meta = moduleMeta(key)
-  const target = domainFor(key).actionTarget(action)
+  const domain = await domainForAsync(key)
+  const target = domain.actionTarget(action)
   if (!target) {
     return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
   }
@@ -58,6 +69,14 @@ export function runAction(key: string, id: number, action: string): ActionResult
   const index = rows.findIndex((row) => Number(row.id) === id)
   if (index < 0) {
     return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
+  }
+  // 模块级业务守卫（例如：水准端点坐标缺失时，禁止用「记录观测」直接办成已确认）。
+  const guard = (domain as { guardAction?: (row: EntryRow, action: string) => string | null }).guardAction
+  if (typeof guard === 'function') {
+    const blocked = guard(rows[index], action)
+    if (blocked) {
+      return { ok: false, message: blocked }
+    }
   }
   const hold = meta.hold
   if (hold && action === hold.action) {
@@ -100,7 +119,8 @@ export function exportEntries(
   for (const row of filterRows(listRows(key), filters)) {
     lines.push([row.id, ...meta.fields.map((field) => row[field] ?? ''), row.status].map(csvCell).join(','))
   }
-  return { filename: `${meta.key}.csv`, content: `\uFEFF${lines.join('\n')}` }
+  return { filename: `${meta.key}.csv`, content: `﻿${lines.join('\n')}` }
+
 }
 
 export function downloadEntries(key: string, filters: Record<string, string> = {}): void {
